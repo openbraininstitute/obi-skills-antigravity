@@ -1,0 +1,73 @@
+name: Sync from obi-skills
+
+# Copies skills/, assets/ and LICENSE from openbraininstitute/obi-skills and
+# applies its plugin version to the manifests here. Everything else in this
+# repository is maintained here.
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: openbraininstitute/obi-skills
+          ref: main
+          path: upstream
+          persist-credentials: false
+      - name: Copy skills and version
+        run: |
+          set -euo pipefail
+          version=$(jq -er .version upstream/.claude-plugin/plugin.json)
+          sha=$(git -C upstream rev-parse --short HEAD)
+
+          # Antigravity ignores everything past 24,000 bytes of a SKILL.md body.
+          # Stop here, keeping the last good version, rather than ship a cut skill.
+          failed=0
+          count=0
+          for f in upstream/skills/*/SKILL.md; do
+            [ -f "$f" ] || continue
+            count=$((count + 1))
+            size=$(awk 'body { print } /^---\r?$/ && !body { if (++n == 2) body = 1 }' "$f" | wc -c)
+            if [ "$size" -gt 24000 ]; then
+              echo "::error::${f#upstream/} body is $size bytes; the Antigravity limit is 24000"
+              failed=1
+            fi
+          done
+          if [ "$count" -eq 0 ]; then
+            echo "::error::No skills found in obi-skills"
+            failed=1
+          fi
+          [ "$failed" -eq 0 ] || exit 1
+
+          rm -rf skills assets
+          cp -R upstream/skills skills
+          cp -R upstream/assets assets
+          cp upstream/LICENSE LICENSE
+          for f in .antigravity-plugin/plugin.json gemini-extension.json; do
+            jq --arg v "$version" '.version = $v' "$f" > "$RUNNER_TEMP/manifest.json"
+            cp "$RUNNER_TEMP/manifest.json" "$f"
+          done
+
+          git add skills assets LICENSE .antigravity-plugin/plugin.json gemini-extension.json
+          if git diff --cached --quiet; then
+            echo "Already up to date with obi-skills@$sha ($version)"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Sync $version from obi-skills@$sha"
+          git push
